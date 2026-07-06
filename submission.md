@@ -1,5 +1,9 @@
 # Mixtape Bug Hunt — Submission
 
+## Commit History
+
+![git log --oneline on bugfix/mixtape showing one commit per bug fix](git-log-screenshot.png)
+
 ## AI Usage
 
 I used Claude (via Claude Code) as a pair-programming tool throughout this project, directing its focus at each step and reviewing everything it produced before it went into the codebase or this document.
