@@ -1,7 +1,16 @@
 # Mixtape Bug Hunt — Submission
 
 ## AI Usage
-(fill in at the end — Milestone 4)
+
+I used Claude (via Claude Code) as a pair-programming tool throughout this project, directing its focus at each step and reviewing everything it produced before it went into the codebase or this document.
+
+**Codebase orientation (Milestone 1):** I directed Claude through the codebase file by file - `routes/songs.py`, then `services/notification_service.py`, then `models.py`, then `services/playlist_service.py`, then the remaining files - using the "file summary" prompting pattern (explain what a module is responsible for and what each function does) before moving to the next one. I used its explanations to build out the Codebase Map in `submission.md`, reviewing and adjusting the wording as I went rather than transcribing verbatim. During this read-through, Claude flagged two things worth noting before any bug was confirmed: `rate_song()` missing a `create_notification()` call that its sibling function `add_to_playlist()` has (this turned out to be Issue #4), and `get_playlist_songs()` returning `songs[:-1]` instead of `songs` (Issue #5). I recorded both as observations, not confirmed bugs, until I reproduced them myself in Milestone 2.
+
+**Reproduction and debugging (Milestones 2-3):** This is where I had to push back on Claude's analysis twice rather than accept its first read. For Issue #3 (search duplicates), its initial read of the code assumed a missing `.distinct()` on a join would cause duplicate results - a reasonable read that matched the repo's own seed data comments and test docstrings. I had it actually run the search against the live seeded DB, exhaustively test single-letter queries, and run `tests/test_search.py` directly, and the bug didn't reproduce: this SQLAlchemy version auto-deduplicates fan-out joins on full ORM entities, which the code (and the test comments) assumed didn't happen. I made the same call on Issue #2 (Friends Listening Now): I had Claude test the exact 24-hour cutoff at multiple boundary points (23:59/24:01) and check raw SQLite storage for timezone issues, and no discrete code defect held up. Rather than forcing a fix onto code that wasn't actually broken, I decided to document the negative finding and move on with #1, #4, and #5 as my three.
+
+For the three bugs I did confirm, I had Claude isolate `update_listening_streak()` directly in a Python shell to simulate a Sunday (the sandbox's real clock was a Monday, and the bug is day-of-week dependent) rather than wait for an actual Sunday, and verify each fix with direct DB queries and curl requests before/after. I also had it run the existing pytest suite after every fix to check for regressions, which is how I found the repo already had tests (`test_playlist_returns_all_songs`, `test_streak_increments_on_sunday`) written with comments describing the exact bugs I'd found - solid confirmation my fixes were correct.
+
+**Where I verified/overrode it directly:** every fix diff, every RCA entry, and the final choice of which 3 bugs to commit to were reviewed by me before anything was written to the file or committed. I made the call to swap Issue #3 out for Issue #2 (and then, after #2 also failed to reproduce, to keep #1/#4/#5 as the final three) rather than accepting the first hypothesis offered.
 
 ## Codebase Map
 1. File roles
