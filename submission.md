@@ -1,0 +1,64 @@
+# Mixtape Bug Hunt — Submission
+
+## AI Usage
+(fill in at the end — Milestone 4)
+
+## Codebase Map
+1. File roles
+routes/songs.py - song-related HTTP routes (search, get detail, rate, listen). Each route just validates input, calls a service function, and maps the result/exception to a JSON response.
+
+service/notification_service.py - creates/reads Notification rows, and also (a bit oddly) owns rate_songs, which persists Rating records.
+
+models.py - defines the 7 SQLAlchemy models (User, Tag, Song, ListeningEvent, Rating, Playlist, Notification) and 3 association tables (friendships, song_tags, playlist_entries). Every model has a to_dict() used for JSON serialization in the routes.
+
+app.py - Flask app factory. Creates the app, configures the DB URI (DATABASE_URL env var, falls back to local SQLite), initializes the shared db instance every model/service imports, registers the four blueprints (songs, playlists, users, feed) under their URL prefixes, and calls db.create_all().
+
+services/streak_service.py - record_listening_event() logs a ListeningEvent and calls update_listening_streak(), which increments the user's streak on consecutive-day listens and resets it to 1 on a gap.
+
+services/feed_service.py - get_friends_listening_now() returns friends' most recent song within a rolling 24-hour window, deduped to one entry per friend. get_activity_feed() is not time-filtered - just the last N events from friends.
+
+services/search_service.py - search_songs() queries Song by title/artist (case-insensitive), outerjoined against the song_tags association table so tags can be attached to results.
+
+routes/playlists.py, routes/users.py, routes/feed.py - same thin pattern as routes/songs.py: parse input, call one service function, map the result or a ValueError to a JSON response and status code.
+
+seed_data.py - wipes and rebuilds the DB with 5 users (with friendships), 25 songs split into 0-tag/1-tag/3+-tag groups, a mix of recent (10-20 min old) and older (2-58 hrs old) listening events, preset last_listened_at values for streak testing, 3 playlists with position-ordered songs, and one manually-seeded working notification as a reference example.
+
+2. Data Flow
+    1. Request comes in: POST /songs/<song_id>/rate with a JSON body.
+    2. routes/songs.py's rate() function reads user_id and score out of the JSON body.
+    3. If either is missing, it returns a 400 error immediately ("user_id and score are required").
+    4. Otherwise it calls notification_service.rate_song(user_id, song_id, int(score)).
+    5. Inside rate_song(): it checks score is between 1 and 5 (raises ValueError if not), checks the song exists (raises ValueError if not found), checks the user exists (raises ValueError if not found).
+    6. It looks up whether this user already has a Rating for this song. If yes, it updates the existing row's score. If no, it creates a new Rating row.
+    7. It commits the session and returns the Rating object.
+    8. Back in the route: on success, it serializes the rating with .to_dict() and returns it with status 201. On ValueError, it returns the error message with status 400.
+
+3. Observation
+
+State is a comparison: add_to_playlist(), defined in the same notification_service.py file, has the same overall shape as rate_song() - validate inputs exist,then persist a change - but it ends with one extra step rate_song() doesn't have:a call to create_notification() that tells the song's original sharer (song.shared_by) that their song was added to a playlist. rate_song() never calls create_notification() anywhere, even though the module's own docstring says notificaitons should fire "when friends interact with a users's shared song." 
+
+4. Data model notes
+
+playlist_entries (the Playlist<->Song join table) is not a plain join table - it carries extra columns: position (explicit ordering), added_by, and added_at. So a song's place in a playlist is a stored value, not derived from insertion order or row id. Anything about playlist ordering will hinge on this position column.
+
+Rating has a UniqueConstraint("user_id", "song_id") - this is why rate_song() (in notification_service.py) has to check for an existing rating and update it rather than always inserting a new one.
+
+5. Observation - services/playlist_service.py
+
+get_playlist_songs() builds the songs list via a query that joins Song to playlist_entries, filters to the given playlist, and orders ascending by position - so the ordering logic itself looks correct. But the return statement does `songs[:-1]` instead of `songs`, a Python slice that drops the last element of any list. Every call to this function will omit whatever song is in the last position of the playlist, regardless of playlist length. Noted as an observation, not yet confirmed against the issue list.
+
+6. Observation - services/streak_service.py
+
+update_listening_streak()'s increment branch reads `elif days_since_last == 1 and today.weekday() != 6:` - weekday() == 6 means Sunday. So on a Sunday, even when the user listened on consecutive days (days_since_last == 1), that extra weekday check is False, the condition falls through to the else branch, and the streak resets to 1 instead of incrementing. Not yet confirmed by reproduction, but lines up with Issue #1's description.
+
+7. Observation - services/search_service.py
+
+search_songs() queries Song outerjoined against the song_tags association table, but never calls .distinct() and doesn't select only Song columns distinctly. A song joined against a table with multiple matching tag rows will come back as one result row per tag row - so a song with 3 tags could appear 3 times in the results. seed_data.py deliberately builds a "3+ tags" group of songs and comments that it exposes Issue #3, which matches.
+
+## Root Cause Analyses
+
+### Issue #5: The last song in a playlist never shows up
+- How I reproduced it: Queried the seeded DB directly to confirm "Late Night Vibes" has 7 songs in `playlist_entries` at positions 1-7. Then hit `GET /playlists/<id>/songs` and got back only 6 songs - cut off after position 6 ("Golden Hour"), missing position 7 ("Free Throws"). Confirmed this happens for every playlist regardless of size, not just this one.
+- How I found the root cause: Traced `routes/playlists.py`'s `get_songs()` to `playlist_service.get_playlist_songs()`. The query itself (join `Song` to `playlist_entries`, filter by playlist, order ascending by `position`) builds the songs list correctly and in the right order. The return line, though, does `[song.to_dict() for song in songs[:-1]]` instead of `songs`. That `[:-1]` slice is the exact moment I was confident - a plain Python slice that unconditionally drops the last element of any list, unrelated to the query logic above it.
+- The root cause: `get_playlist_songs()` correctly queries and orders all songs in the playlist, but its return statement slices off the last element (`songs[:-1]`) before converting to dicts. This has nothing to do with playlist size or position values - it always drops whichever song ends up last after sorting, on every call, for every playlist.
+- My fix and side-effect check: Changed `songs[:-1]` to `songs` in `services/playlist_service.py`. Re-ran the request against "Late Night Vibes" and confirmed all 7 songs now come back in the correct order, including "Free Throws" at the end. Ran the full test suite (`pytest tests/`) - `tests/test_playlists.py::test_playlist_returns_all_songs` (which asserts `len(songs) == 5` and has a comment "Bug causes this to return 4") and `test_playlist_returns_songs_in_order` both now pass, along with `test_empty_playlist_returns_empty_list` (empty-playlist edge case still returns `[]` correctly, since slicing an empty list was never the issue). No other tests were affected.
